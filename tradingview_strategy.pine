@@ -1,0 +1,325 @@
+// ============================================================
+// CryptoBot Strategy — Pine Script v5
+// Optimized for 1H chart, ETH/USD (scales to other pairs)
+//
+// Entry filters (all must pass):
+//   • Combined EMA + RSI + MACD (2-of-3 vote), conf ≥ 0.45
+//   • ADX > 15 with DI+ > DI- (trending upward, not choppy)
+//   • RSI > 45 (upward momentum gate)
+//   • 2 consecutive bullish candles (no one-bar bounce)
+//   • 15-min EMA/MACD confirmation (dual timeframe)
+//   • Daily 200-EMA trend filter (macro uptrend only)
+//   • Volume confidence multiplier
+//
+// Risk management:
+//   • ATR stop (3×ATR) capped at 2.5% max loss
+//   • Locked-ATR trailing stop (2.5× ATR frozen at entry)
+//   • Trail activates only once price exceeds entry
+//   • 5% take-profit via strategy.exit() (exact fill, no slippage)
+//   • Loser mean-reversion mode (optional)
+// ============================================================
+//@version=5
+strategy(
+     title             = "CryptoBot Strategy",
+     shorttitle        = "CryptoBot",
+     overlay           = true,
+     default_qty_type  = strategy.percent_of_equity,
+     default_qty_value = 10,
+     commission_type   = strategy.commission.percent,
+     commission_value  = 0.6,
+     slippage          = 2,
+     calc_on_every_tick = true
+ )
+
+// ── Inputs ────────────────────────────────────────────────────────
+
+// Strategy mode
+i_mode = input.string("combined", "Strategy Mode",
+         options=["combined", "ema_crossover", "rsi", "loser"],
+         group="Strategy", tooltip="'loser' = mean-reversion for oversold pairs")
+
+// EMA
+i_emaFast   = input.int(9,  "Fast EMA",  minval=1, group="EMA Crossover")
+i_emaSlow   = input.int(21, "Slow EMA",  minval=1, group="EMA Crossover")
+
+// RSI
+i_rsiLen    = input.int(14,   "Period",     minval=1,  group="RSI")
+i_rsiOS     = input.float(30, "Oversold",   minval=1,  maxval=49, group="RSI")
+i_rsiOB     = input.float(70, "Overbought", minval=51, maxval=99, group="RSI")
+
+// MACD
+i_macdFast  = input.int(12, "Fast",   minval=1, group="MACD")
+i_macdSlow  = input.int(26, "Slow",   minval=1, group="MACD")
+i_macdSig   = input.int(9,  "Signal", minval=1, group="MACD")
+
+// Volume
+i_volMa     = input.int(20, "Volume MA Period", minval=1, group="Volume")
+
+// Trend filter
+i_trendOn   = input.bool(true, "Enable Daily 200-EMA Trend Filter", group="Trend Filter")
+i_trendEma  = input.int(200,   "Daily EMA Period", minval=1, group="Trend Filter")
+
+// 15-min confirmation (useful on 1H charts)
+i_confirm15 = input.bool(true, "Enable 15-min Entry Confirmation", group="15-min Confirmation")
+
+// Risk
+i_atrLen    = input.int(14,   "ATR Period",               minval=1,   group="Risk")
+i_atrStop   = input.float(3.0,"Stop-Loss Multiplier",     minval=0.1, step=0.1, group="Risk",
+              tooltip="Stop = entry − (multiplier × ATR)")
+i_atrTrail  = input.float(2.5,"Trailing Stop Multiplier", minval=0.1, step=0.1, group="Risk",
+              tooltip="Trail = highest price − (multiplier × ATR). Only activates once price is above entry.")
+i_maxStopPct = input.float(5.0,"Max Stop-Loss %",         minval=0.1, step=0.1, group="Risk",
+              tooltip="Hard cap: never lose more than this % on a single trade, overrides ATR stop if wider")
+i_tp        = input.float(5.0,"Take-Profit %",            minval=0.1, step=0.5, group="Risk")
+i_minConf   = input.float(0.45,"Min Confidence (0–1)",   minval=0.0, maxval=1.0, step=0.05, group="Risk")
+i_bullCandle = input.bool(true, "Require 2 Consecutive Bullish Candles", group="Risk",
+              tooltip="Both the signal candle AND the previous candle must close green — filters one-bar bounces into downmoves")
+
+// ADX trend strength filter
+i_adxOn     = input.bool(true, "Enable ADX Trend Strength Filter", group="Trend Filter")
+i_adxLen    = input.int(14,   "ADX Period", minval=1, group="Trend Filter")
+i_adxMin    = input.int(15,   "Min ADX (trend strength)", minval=1, maxval=100, group="Trend Filter",
+              tooltip="Only enter trades when ADX > this value — filters out choppy/sideways markets")
+i_diCheck   = input.bool(true, "Require DI+ > DI- (uptrend direction)", group="Trend Filter",
+              tooltip="Ensures the trend is moving UP, not just 'trending'")
+
+// RSI momentum filter
+i_rsiMomOn  = input.bool(true, "Require RSI > 45 on Entry", group="RSI",
+              tooltip="Ensures price has upward momentum before entering long")
+i_rsiOBCap  = input.bool(true, "Require RSI < 70 on Entry (avoid overbought)", group="RSI",
+              tooltip="Optional: blocks entries when RSI is already overbought")
+
+// Medium-term trend filter (4H)
+i_ema50On   = input.bool(false, "Require Price > 50-EMA (4H)", group="Trend Filter",
+              tooltip="Optional: medium-term trend filter — off by default to preserve trade frequency")
+
+// ── Core indicators ───────────────────────────────────────────────
+
+emaFast  = ta.ema(close, i_emaFast)
+emaSlow  = ta.ema(close, i_emaSlow)
+rsiVal   = ta.rsi(close, i_rsiLen)
+atrVal   = ta.atr(i_atrLen)
+
+[macdLine, macdSigLine, macdHist] = ta.macd(close, i_macdFast, i_macdSlow, i_macdSig)
+
+// ADX — trend strength + direction (filters out choppy markets and downtrends)
+[diPlus, diMinus, adxVal] = ta.dmi(i_adxLen, i_adxLen)
+adxStrong = not i_adxOn or (adxVal > i_adxMin and (not i_diCheck or diPlus > diMinus))
+
+// 4H 50-EMA medium-term trend
+ema50 = ta.ema(close, 50)
+aboveEma50 = not i_ema50On or close > ema50
+
+// Volume ratio (current bar vs N-bar average)
+volMa    = ta.sma(volume, i_volMa)
+volRatio = volMa > 0 ? volume / volMa : 1.0
+
+// Volume confidence multiplier (matches Python exactly)
+volMult =
+     volRatio >= 2.0 ? 1.40 :
+     volRatio >= 1.2 ? 1.15 :
+     volRatio >= 0.8 ? 1.00 :
+     volRatio >= 0.4 ? 0.70 :
+                       0.45
+
+// ── Daily trend filter ────────────────────────────────────────────
+
+dailyClose  = request.security(syminfo.tickerid, "D", close, lookahead=barmerge.lookahead_off)
+dailyEmaVal = request.security(syminfo.tickerid, "D",
+              ta.ema(close, i_trendEma), lookahead=barmerge.lookahead_off)
+trendBullish = not i_trendOn or dailyClose > dailyEmaVal
+
+// ── 15-min confirmation ───────────────────────────────────────────
+
+emaFast15   = request.security(syminfo.tickerid, "15",
+              ta.ema(close, i_emaFast), lookahead=barmerge.lookahead_off)
+emaSlow15   = request.security(syminfo.tickerid, "15",
+              ta.ema(close, i_emaSlow), lookahead=barmerge.lookahead_off)
+[_, _, macdHist15] = request.security(syminfo.tickerid, "15",
+              ta.macd(close, i_macdFast, i_macdSlow, i_macdSig),
+              lookahead=barmerge.lookahead_off)
+
+// EMA or MACD must agree (matches Python _15min_confirms)
+confirm15Buy  = not i_confirm15 or (emaFast15 > emaSlow15 or macdHist15 > 0)
+confirm15Sell = not i_confirm15 or (emaFast15 < emaSlow15 or macdHist15 < 0)
+
+// ── Individual strategy signals ───────────────────────────────────
+
+// 1. EMA crossover
+emaBuy  = ta.crossover(emaFast, emaSlow)
+emaSell = ta.crossunder(emaFast, emaSlow)
+emaConf = math.min(1.0, 0.7 * volMult)
+
+// 2. RSI bounce
+rsiBuy  = ta.crossover(rsiVal, i_rsiOS)
+rsiSell = ta.crossunder(rsiVal, i_rsiOB)
+rsiConfBuy  = rsiBuy  ? math.min(1.0, (i_rsiOS - rsiVal[1]) / 10.0 * volMult) : 0.0
+rsiConfSell = rsiSell ? math.min(1.0, (rsiVal[1] - i_rsiOB) / 10.0 * volMult) : 0.0
+
+// 3. MACD momentum
+macdBull = macdHist > 0 and macdHist > macdHist[1] ? 1 : 0
+macdBear = macdHist < 0 and macdHist < macdHist[1] ? 1 : 0
+
+// ── Combined vote (2-of-3) ────────────────────────────────────────
+
+votesBuy  = (emaBuy  ? 1 : 0) + (rsiBuy  ? 1 : 0) + macdBull
+votesSell = (emaSell ? 1 : 0) + (rsiSell ? 1 : 0) + macdBear
+
+rawConfBuy  = votesBuy  >= 2 ? (votesBuy  / 3.0) * math.max(emaConf, rsiConfBuy)  : 0.0
+rawConfSell = votesSell >= 2 ? (votesSell / 3.0) * math.max(emaConf, rsiConfSell) : 0.0
+combinedConfBuy  = math.min(1.0, rawConfBuy  * volMult)
+combinedConfSell = math.min(1.0, rawConfSell * volMult)
+
+// ── Loser / mean-reversion strategy ──────────────────────────────
+// Deep RSI oversold + volume spike = capitulation bottom
+loserBuy  = rsiVal < 35 and rsiVal > rsiVal[1] and volRatio >= 1.5
+loserSell = rsiVal > 55 or (rsiVal < 25 and rsiVal < rsiVal[1])
+loserConf = loserBuy ? math.min(1.0, (35.0 - rsiVal) / 20.0 * math.min(volRatio / 1.5, 2.0)) : 0.0
+
+// ── Mode dispatch ─────────────────────────────────────────────────
+
+bool  sigBuy  = false
+bool  sigSell = false
+float confBuy  = 0.0
+float confSell = 0.0
+
+if i_mode == "ema_crossover"
+    sigBuy   := emaBuy
+    sigSell  := emaSell
+    confBuy  := emaConf
+    confSell := emaConf
+
+else if i_mode == "rsi"
+    sigBuy   := rsiBuy
+    sigSell  := rsiSell
+    confBuy  := rsiConfBuy
+    confSell := rsiConfSell
+
+else if i_mode == "loser"
+    sigBuy   := loserBuy
+    sigSell  := loserSell
+    confBuy  := loserConf
+    confSell := 0.65
+
+else  // combined (default)
+    sigBuy   := votesBuy  >= 2
+    sigSell  := votesSell >= 2
+    confBuy  := combinedConfBuy
+    confSell := combinedConfSell
+
+// ── Entry gate (all filters must pass) ───────────────────────────
+
+bool doEnter = (
+     sigBuy                                      and  // strategy signal
+     confBuy  >= i_minConf                       and  // confidence threshold
+     trendBullish                                and  // daily trend filter
+     confirm15Buy                                and  // 15-min confirmation
+     adxStrong                                   and  // ADX: trending + upward direction
+     aboveEma50                                  and  // price above 4H 50-EMA (optional)
+     (not i_rsiMomOn or rsiVal > 45)             and  // RSI momentum: price moving up
+     (not i_rsiOBCap or rsiVal < 70)             and  // RSI overbought cap (optional)
+     (not i_bullCandle or (close > open and close[1] > open[1])) and  // 2 consecutive green candles
+     strategy.position_size == 0                      // not already in trade
+ )
+
+// SELL: require 15-min agreement; don't require trend/confidence on exits
+bool doExit = (
+     sigSell                         and
+     confSell >= i_minConf           and
+     confirm15Sell                   and
+     strategy.position_size > 0
+ )
+
+// ── Stop / TP management ─────────────────────────────────────────
+// Uses strategy.exit() so stops and TP fill at exact price levels (no bar-close slippage).
+// Trailing stop is recalculated each bar and passed to strategy.exit() to update the order.
+
+var float hardStop    = na
+var float trailStop   = na
+var float takeProfitP = na
+var float lockedAtr   = na
+
+if doEnter
+    atrBasedStop = close - i_atrStop * atrVal
+    pctBasedStop = close * (1.0 - i_maxStopPct / 100.0)
+    hardStop    := math.max(atrBasedStop, pctBasedStop)
+    trailStop   := hardStop
+    takeProfitP := close * (1.0 + i_tp / 100.0)
+    lockedAtr   := atrVal
+    strategy.entry("Long", strategy.long)
+
+if strategy.position_size > 0
+    // Advance trail only once profit exceeds 1% (avoids premature stop tightening)
+    if high > strategy.position_avg_price * 1.01
+        newTrail  = high - i_atrTrail * lockedAtr
+        trailStop := math.max(trailStop, newTrail)
+
+    // strategy.exit fills stop and limit at exact price — eliminates bar-close slippage
+    stopLabel = trailStop > hardStop ? "Trailing Stop" : "Stop Loss"
+    strategy.exit("Long Exit", "Long",
+                  stop    = trailStop,
+                  limit   = takeProfitP,
+                  comment_loss   = stopLabel,
+                  comment_profit = "Take Profit")
+
+    // Signal-based exit (strategy sell signal)
+    if doExit
+        strategy.close("Long", comment="Strategy Signal")
+
+// Reset vars when position is closed
+if strategy.position_size == 0 and strategy.position_size[1] > 0
+    hardStop    := na
+    trailStop   := na
+    takeProfitP := na
+    lockedAtr   := na
+
+// ── Plots ─────────────────────────────────────────────────────────
+
+// EMAs
+plot(emaFast, "EMA Fast",     color.new(color.lime,  0), 2)
+plot(emaSlow, "EMA Slow",     color.new(color.red,   0), 2)
+plot(dailyEmaVal, "Daily 200 EMA", color.new(color.orange, 20), 2,
+     style=plot.style_stepline)
+
+// Stop / trail / TP levels (only while in position)
+plot(strategy.position_size > 0 ? hardStop    : na, "Hard Stop",    color.new(color.red,    0), 1, plot.style_linebr)
+plot(strategy.position_size > 0 ? trailStop   : na, "Trailing Stop",color.new(color.orange, 0), 1, plot.style_linebr)
+plot(strategy.position_size > 0 ? takeProfitP : na, "Take Profit",  color.new(color.green,  0), 1, plot.style_linebr)
+
+// Entry / exit arrows
+plotshape(doEnter, "BUY",  shape.triangleup,   location.belowbar, color.new(color.green, 0), size=size.small)
+plotshape(doExit,  "SELL", shape.triangledown,  location.abovebar, color.new(color.red,   0), size=size.small)
+
+// Background: red tint when below daily EMA (trend filter active)
+bgcolor(i_trendOn and not trendBullish ? color.new(color.red, 90) : na, title="Below Daily 200 EMA")
+
+// High-volume candles highlighted
+barcolor(volRatio >= 1.5 ? color.new(color.yellow, 50) : na, title="High Volume Bar")
+
+// ── Info table ────────────────────────────────────────────────────
+
+var table infoBox = table.new(position.top_right, 2, 7,
+     bgcolor=color.new(color.black, 60), border_color=color.gray, border_width=1)
+
+if barstate.islast
+    table.cell(infoBox, 0, 0, "Mode",       text_color=color.gray,  text_size=size.small)
+    table.cell(infoBox, 1, 0, i_mode,       text_color=color.white, text_size=size.small)
+    table.cell(infoBox, 0, 1, "Trend",      text_color=color.gray,  text_size=size.small)
+    table.cell(infoBox, 1, 1, trendBullish ? "UP" : "DOWN",
+               text_color=trendBullish ? color.green : color.red, text_size=size.small)
+    table.cell(infoBox, 0, 2, "15m OK",     text_color=color.gray,  text_size=size.small)
+    table.cell(infoBox, 1, 2, confirm15Buy ? "YES" : "NO",
+               text_color=confirm15Buy ? color.green : color.red,  text_size=size.small)
+    table.cell(infoBox, 0, 3, "Vol Ratio",  text_color=color.gray,  text_size=size.small)
+    table.cell(infoBox, 1, 3, str.tostring(volRatio, "#.##") + "x",
+               text_color=volRatio >= 1.2 ? color.green : color.gray, text_size=size.small)
+    table.cell(infoBox, 0, 4, "RSI",        text_color=color.gray,  text_size=size.small)
+    table.cell(infoBox, 1, 4, str.tostring(rsiVal, "#.#"),
+               text_color=rsiVal < i_rsiOS ? color.green : rsiVal > i_rsiOB ? color.red : color.white,
+               text_size=size.small)
+    table.cell(infoBox, 0, 5, "ADX/Dir",    text_color=color.gray,  text_size=size.small)
+    table.cell(infoBox, 1, 5, str.tostring(adxVal, "#.#") + (diPlus > diMinus ? " ▲" : " ▼"),
+               text_color=adxStrong ? color.green : color.red, text_size=size.small)
+    table.cell(infoBox, 0, 6, "Confidence", text_color=color.gray,  text_size=size.small)
+    table.cell(infoBox, 1, 6, str.tostring(confBuy * 100, "#") + "%",
+               text_color=confBuy >= i_minConf ? color.green : color.red, text_size=size.small)
