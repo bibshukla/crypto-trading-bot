@@ -265,6 +265,7 @@ class TradingBot:
             return self.paper.portfolio_usd(prices)
         try:
             balances = self.client.get_portfolio_value()
+            print(f"  [PORTFOLIO DEBUG] balances={balances}")
             total = balances.get("USDC", 0.0) + balances.get("USD", 0.0)
             # Value ALL token holdings — both pinned pairs and watchlist rotation picks
             # Build a base→pair lookup from every pair we currently have prices for
@@ -283,6 +284,7 @@ class TradingBot:
             return total
         except Exception as exc:
             logger.error("Could not fetch live portfolio: %s", exc)
+            print(f"  [PORTFOLIO ERROR] {exc}")
             return 0.0
 
     # ------------------------------------------------------------------
