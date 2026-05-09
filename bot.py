@@ -265,26 +265,28 @@ class TradingBot:
             return self.paper.portfolio_usd(prices)
         try:
             balances = self.client.get_portfolio_value()
-            print(f"  [PORTFOLIO DEBUG] balances={balances}")
             total = balances.get("USDC", 0.0) + balances.get("USD", 0.0)
-            # Value ALL token holdings — both pinned pairs and watchlist rotation picks
-            # Build a base→pair lookup from every pair we currently have prices for
+            # Build base→price from current watchlist prices
             price_by_base = {p.split("-")[0]: v for p, v in prices.items()}
-            # Also include TRADING_PAIRS in case they're not in current prices dict
-            for pair in config.TRADING_PAIRS:
-                base = pair.split("-")[0]
-                if base not in price_by_base and pair in prices:
-                    price_by_base[base] = prices[pair]
+            # For any held token NOT in the watchlist, fetch its price directly
+            for base, qty in balances.items():
+                if base in ("USDC", "USD") or qty <= 0:
+                    continue
+                if base not in price_by_base:
+                    try:
+                        px = self.client.get_current_price(f"{base}-USDC")
+                        price_by_base[base] = px
+                    except Exception:
+                        pass  # token has no USDC pair — skip
             for base, qty in balances.items():
                 if base in ("USDC", "USD"):
-                    continue  # already counted above
+                    continue
                 px = price_by_base.get(base, 0.0)
                 if px > 0 and qty > 0:
                     total += qty * px
             return total
         except Exception as exc:
             logger.error("Could not fetch live portfolio: %s", exc)
-            print(f"  [PORTFOLIO ERROR] {exc}")
             return 0.0
 
     # ------------------------------------------------------------------

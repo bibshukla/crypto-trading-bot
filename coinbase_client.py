@@ -168,8 +168,19 @@ class CoinbaseClient:
     # ------------------------------------------------------------------
 
     def get_accounts(self) -> list[dict]:
-        data = self._get("/api/v3/brokerage/accounts")
-        return data.get("accounts", [])
+        """Fetch all accounts, following pagination cursors."""
+        accounts = []
+        cursor = None
+        while True:
+            params = {"limit": 250}
+            if cursor:
+                params["cursor"] = cursor
+            data = self._get("/api/v3/brokerage/accounts", params=params)
+            accounts.extend(data.get("accounts", []))
+            cursor = data.get("cursor")
+            if not cursor or not data.get("has_next"):
+                break
+        return accounts
 
     def get_portfolio_value(self) -> dict[str, float]:
         """Return {currency: balance} mapping."""
