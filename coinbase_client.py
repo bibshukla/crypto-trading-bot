@@ -4,6 +4,7 @@ Uses JWT (ES256) authentication as required by the current API.
 Docs: https://docs.cdp.coinbase.com/advanced-trade/docs/welcome
 """
 
+import os
 import time
 import uuid
 import json
@@ -154,8 +155,9 @@ class CoinbaseClient:
         # Minimum volume filter
         eligible = [e for e in eligible if e["volume_24h"] >= config.MIN_VOLUME_24H]
         if mode == "losers":
-            # Only coins that are actually down (at least -3%)
-            eligible = [e for e in eligible if e["pct_change_24h"] <= -3.0]
+            # Only coins that are actually down (at least MIN_LOSER_PCT%)
+            min_loss = float(os.getenv("MIN_LOSER_PCT", "-3.0"))
+            eligible = [e for e in eligible if e["pct_change_24h"] <= min_loss]
             eligible.sort(key=lambda x: x["pct_change_24h"])  # most negative first
         else:
             eligible.sort(key=lambda x: x["pct_change_24h"], reverse=True)
@@ -166,8 +168,19 @@ class CoinbaseClient:
     # ------------------------------------------------------------------
 
     def get_accounts(self) -> list[dict]:
-        data = self._get("/api/v3/brokerage/accounts")
-        return data.get("accounts", [])
+        """Fetch all accounts, following pagination cursors."""
+        accounts = []
+        cursor = None
+        while True:
+            params = {"limit": 250}
+            if cursor:
+                params["cursor"] = cursor
+            data = self._get("/api/v3/brokerage/accounts", params=params)
+            accounts.extend(data.get("accounts", []))
+            cursor = data.get("cursor")
+            if not cursor or not data.get("has_next"):
+                break
+        return accounts
 
     def get_portfolio_value(self) -> dict[str, float]:
         """Return {currency: balance} mapping."""

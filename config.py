@@ -11,7 +11,7 @@ class Config:
 
     # Trading mode
     TRADING_MODE: str = os.getenv("TRADING_MODE", "paper").lower()
-    IS_PAPER: bool = TRADING_MODE == "live"
+    IS_PAPER: bool = TRADING_MODE == "paper"
 
     # Pairs
     TRADING_PAIRS: list[str] = [
